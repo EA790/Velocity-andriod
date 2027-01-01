@@ -1,0 +1,78 @@
+name: Sync game source
+
+# Mirrors the full Velocity game (project files, src/, data/, assets/, tools/, docs/) from the
+# source repository into this one: EA790/Data-of-velocity by default, override with the
+# repository variable SOURCE_REPO / SOURCE_REF.
+#
+# Why a workflow instead of a direct push: the assets are 68 MB of binary files (.glb car
+# models and .blend sources), which only a git client can transfer. This job runs on a GitHub
+# runner, so it copies everything byte-for-byte, including binaries.
+#
+#   - Runs automatically when this file first lands in .github/workflows/, then on demand from
+#     Actions -> Sync game source -> Run workflow (optional source_ref input).
+#   - .git, .github and ci/ are preserved: this repository's own workflows are never touched.
+#   - Files deleted in the source are deleted here too (true mirror) for everything else.
+#   - Commits as github-actions[bot]; the bot's push does not re-trigger workflows.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Source ref to mirror (branch, tag or SHA)'
+        required: false
+        default: main
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sync-game-source.yml'
+
+permissions:
+  contents: write
+
+env:
+  SOURCE_REPO: ${{ vars.SOURCE_REPO || 'EA790/Data-of-velocity' }}
+  SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+
+concurrency:
+  group: sync-game-source
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Mirror game files into this repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Clone the game source
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${SOURCE_REF}" "https://github.com/${SOURCE_REPO}.git" /tmp/source
+          du -sh /tmp/source
+          echo "Source files: $(find /tmp/source -type f -not -path '*/.git/*' | wc -l)"
+
+      - name: Mirror files (keeps .git, .github and ci/)
+        run: |
+          set -euo pipefail
+          rsync -a --delete --stats --exclude '.git' --exclude '.github' --exclude 'ci/' /tmp/source/ ./
+          echo "Files here now: $(find . -type f -not -path './.git/*' | wc -l)"
+          test -f project.godot
+          test -f export_presets.cfg
+          test -f data/world/world_map.json
+          ls assets/models/cars 2>/dev/null || true
+
+      - name: Commit mirrored files
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "::notice::Already identical to ${SOURCE_REPO}@${SOURCE_REF}"
+            exit 0
+          fi
+          git commit -m "Mirror game from ${SOURCE_REPO}@${SOURCE_REF}"
+          git push
+          echo "::notice::Mirrored $(git show --stat --oneline HEAD | tail -1)"

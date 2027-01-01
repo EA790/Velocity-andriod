@@ -1,58 +1,62 @@
-# Velocity — game data + signed Android APK
+# Velocity — game + signed Android APK
 
-This repository holds **Velocity's game data only** (`data/**`, JSON) plus GitHub Actions
-workflows that keep the data in sync and build + **sign** the Android APK.
+This repository holds the **Velocity game** (Godot project, `src/`, `data/`, `assets/`, `tools/`,
+docs) plus GitHub Actions workflows that keep it in sync with the source repository and build +
+**sign** the Android APK.
 
-- Game source (Godot project, GDScript, models, export preset): `EA790/Data-of-velocity`
-- Game data (cars, brands, races, tuning, store, blacklist, world map, credits, schemas):
-  this repository, under `data/`
+- Upstream source: `EA790/Data-of-velocity`
+- This repository: a mirror of that game plus the signing/APK pipeline
 
-The APK workflow overlays this repo's `data/` on top of the source project before exporting,
-so editing a JSON file here and pushing to `main` produces a fresh APK with the updated data.
+The APK workflow builds whatever is in this repository, so pushing a change here (a JSON file
+under `data/`, a script under `src/`) produces a fresh signed APK on the next push to `main`.
 
 ## Enabling the workflows (one time, ~30 seconds)
 
 The GitHub app connected to this workspace can write normal files but not
-`.github/workflows/**`, so the two workflows are staged in `ci/` and must be moved once:
+`.github/workflows/**`, so both workflows are staged in `ci/` and must be moved once:
 
 | Staged file | Move to |
 |---|---|
-| `ci/sync-game-data.yml` | `.github/workflows/sync-game-data.yml` |
+| `ci/sync-game-source.yml` | `.github/workflows/sync-game-source.yml` |
 | `ci/android-signed-apk.yml` | `.github/workflows/android-signed-apk.yml` |
 
 On github.com: open the file → **pencil (Edit)** → put the full new path in the file-name
-field → **Commit changes**. Do `sync-game-data.yml` first: it runs immediately, imports all
-37 JSON files into `data/` and pushes them as `github-actions[bot]`.
+field → **Commit changes**. Do `sync-game-source.yml` first: it runs immediately and mirrors
+the whole game (including the 4 `.glb` car models and 18 `.blend` sources, ~68 MB) into this
+repository as `github-actions[bot]`.
 
-(Alternative, if you prefer: give the connected GitHub app the *workflows* permission and ask
-Freecode to push them directly to `.github/workflows/`.)
+(Alternative: give the connected GitHub app the *workflows* permission and ask Freecode to
+push straight into `.github/workflows/`.)
 
 ## Repository layout
 
 ```
-data/                          Game data (JSON only, loaded at runtime from res://data/)
-  assets/ blacklist/ brands/ cars/ cockpits/ graphics/ races/ schemas/ store/ tuning/ world/
-  credits.json
-ci/                            Staged workflow files (move to .github/workflows/ to enable)
-  android-signed-apk.yml       Builds + signs the APK, uploads it, optional Release asset
-  sync-game-data.yml           Imports missing data/** from the game source repository
-.github/workflows/             Enabled workflows (GitHub only runs files here)
+project.godot, export_presets.cfg   Godot project (mirrored)
+src/                                GDScript gameplay code
+data/                               Game data (JSON: cars, brands, races, tuning, store, ...)
+assets/models, assets/blender       Car models (.glb) and Blender sources (.blend)
+tools/                              Asset pipeline and pinned tool bootstraps
+ci/                                 Staged workflow files (move to .github/workflows/ to enable)
+  sync-game-source.yml              Mirrors the whole game from the source repository
+  android-signed-apk.yml            Builds + signs the APK, uploads it, optional Release asset
 ```
 
-## Keeping `data/` up to date
+## Keeping the game up to date
 
-`Sync game data` clones the game source repository and copies in **only the files that are
-missing here** — it never overwrites an edit you made in this repository. Run it again from
-**Actions → Sync game data → Run workflow** after the source adds new JSON.
+`Sync game source` clones `SOURCE_REPO` (default `EA790/Data-of-velocity`) at `SOURCE_REF`
+(default `main`) and mirrors it here, excluding `.git`, `.github` and `ci/` so this
+repository's own workflows survive. Run it again from **Actions → Sync game source → Run
+workflow** after the upstream game changes — it is a true mirror, so upstream deletions are
+applied too.
 
 ## How the APK workflow works
 
 `android-signed-apk.yml` (name: **Signed Android APK**):
 
-1. Checks out this repository (`data/`) and the game source repository
-   (`EA790/Data-of-velocity`, override with the repository variable `SOURCE_REPO`).
-2. Assembles the build tree: source project first, then this repo's `data/` on top. If a full
-   Godot project ever lives in this repository, that copy is used as-is.
+1. Checks out this repository and the game source repository (`SOURCE_REPO`, default
+   `EA790/Data-of-velocity`).
+2. Assembles the build tree: this repository's files if `project.godot` is here, otherwise the
+   source repository with this repository's `data/` overlaid on top.
 3. Installs JDK 17, Android SDK (platform 34 / build-tools 34.0.0) and Godot 4.8-stable with
    its Android export templates.
 4. Imports the project and exports `build/velocity.apk` (arm64-v8a, `com.shutberry.velocity`).
@@ -65,8 +69,7 @@ missing here** — it never overwrites an edit you made in this repository. Run 
 8. On a `v*` tag, or with the `release_tag` input set, attaches the APK to that GitHub Release.
 
 Triggers: every push to `main`, and manual runs from **Actions → Signed Android APK → Run
-workflow** (optional `source_ref` to build another branch/tag/SHA of the source, optional
-`release_tag`).
+workflow** (optional `source_ref`, optional `release_tag`).
 
 ## Signing secrets (add in the GitHub UI, never in chat or files)
 
@@ -106,9 +109,8 @@ gh secret set ANDROID_KEY_PASSWORD
 
 ## Notes
 
-- `data/` is validated by the schemas in `data/schemas/`; keep it JSON-only and data-driven
-  (no code in this repository).
-- The workflow builds the source repo's `main` unless `source_ref` says otherwise, so it
-  always uses the current engine code; only the data comes from here.
+- `data/` is validated by the schemas in `data/schemas/`; keep it JSON-only and data-driven.
+- Large binaries are fine in git here (largest file is an 18 MB `.glb`), but a full clone is
+  ~120 MB, so prefer shallow clones in CI.
 - The repository is spelled `velocity-andriod` as requested — rename it under Settings if it
   was meant to be `velocity-android` (GitHub keeps redirects for the old name).
