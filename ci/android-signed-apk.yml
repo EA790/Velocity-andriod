@@ -1,0 +1,213 @@
+name: Signed Android APK
+
+# Builds and signs Velocity's Android APK (com.shutberry.velocity, arm64-v8a).
+#
+# This repository carries game data only (data/**), so the workflow checks out the engine
+# project (project.godot, src/, assets/, tools/, export_presets.cfg) from the source
+# repository (repository variable SOURCE_REPO, default EA790/Data-of-velocity), overlays
+# this repository's data/ on top, imports and exports. If a full project ever lives in this
+# repository (project.godot present at the root), that copy is used as-is.
+#
+# Signing:
+#   Add these repository secrets (Settings -> Secrets and variables -> Actions):
+#     ANDROID_KEYSTORE_BASE64    base64 of the release keystore file
+#     ANDROID_KEYSTORE_PASSWORD  keystore password
+#     ANDROID_KEY_ALIAS          key alias inside the keystore
+#     ANDROID_KEY_PASSWORD       key password
+#   With ANDROID_KEYSTORE_BASE64 set, the release APK is signed with that keystore (keep
+#   the same key for every store update). Without it, a debug-signed APK is produced for
+#   testing. The keystore is decoded into $RUNNER_TEMP for the job only and is never
+#   written to the repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Game source ref (branch, tag or SHA) to build'
+        required: false
+        default: main
+      release_tag:
+        description: 'Attach the APK to this GitHub Release tag (e.g. v0.1.0). Leave empty for artifact only.'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: signed-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_REPO: ${{ vars.SOURCE_REPO || 'EA790/Data-of-velocity' }}
+  SOURCE_REF: ${{ inputs.source_ref || 'main' }}
+  GODOT_VERSION: 4.8-stable
+  GODOT_TEMPLATE_DIR: 4.8.stable
+  APK_PATH: work/build/velocity.apk
+
+jobs:
+  apk:
+    name: Build and sign APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout game data (this repository)
+        uses: actions/checkout@v4
+        with:
+          path: datarepo
+
+      - name: Checkout game source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.SOURCE_REF }}
+          path: source
+          token: ${{ secrets.SOURCE_REPO_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Assemble build tree (source project + this repo's data)
+        run: |
+          set -euo pipefail
+          rm -rf work
+          if [ -f datarepo/project.godot ]; then
+            echo "Full project found in this repository; building it as-is."
+            mkdir -p work
+            cp -a datarepo/. work/
+          else
+            echo "Using ${SOURCE_REPO}@${SOURCE_REF} as the project; overlaying this repository's data/."
+            mkdir -p work
+            cp -a source/. work/
+            rm -rf work/data work/.github
+            cp -a datarepo/data work/data
+          fi
+          # Never ship editor/CI metadata inside the export.
+          rm -rf work/.git work/.github
+          test -f work/project.godot
+          test -f work/export_presets.cfg
+          test -f work/data/world/world_map.json
+          echo "Project files: $(find work -maxdepth 1 -mindepth 1 | wc -l) top-level entries"
+          ls -la work/data
+
+      - name: Show data change since the source project
+        run: |
+          set -euo pipefail
+          if [ -d source/data ]; then
+            diff -rq source/data datarepo/data || true
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      - name: Install Godot ${{ env.GODOT_VERSION }} and Android export templates
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.cache/freecode-tools/godot-4.8/godot"
+          mkdir -p "$(dirname "$GODOT_BIN")" "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}"
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}"
+          curl -fL --retry 3 -o /tmp/godot.zip "${base}/Godot_v${GODOT_VERSION}_linux.x86_64.zip"
+          unzip -q -o /tmp/godot.zip -d /tmp/godot_bin
+          mv /tmp/godot_bin/Godot_v${GODOT_VERSION}_linux.x86_64 "$GODOT_BIN"
+          chmod +x "$GODOT_BIN"
+          "$GODOT_BIN" --version
+          curl -fL --retry 3 -o /tmp/templates.tpz "${base}/Godot_v${GODOT_VERSION}_export_templates.tpz"
+          unzip -q -o /tmp/templates.tpz -d /tmp/godot_templates
+          cp /tmp/godot_templates/templates/android_debug.apk /tmp/godot_templates/templates/android_release.apk "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
+          ls -l "$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATE_DIR}/"
+          echo "GODOT_BIN=$GODOT_BIN" >> "$GITHUB_ENV"
+
+      - name: Create debug keystore
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.android"
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android -keystore "$HOME/.android/debug.keystore" -storepass android -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+          fi
+
+      - name: Import project resources
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          "$GODOT_BIN" --headless --path work --import
+
+      - name: Export and sign APK
+        id: export
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          mkdir -p work/build
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "Release keystore secret found: exporting a RELEASE-SIGNED APK."
+            KEYSTORE_PATH="$RUNNER_TEMP/velocity-release.keystore"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$KEYSTORE_PATH"
+            export GODOT_ANDROID_KEYSTORE_RELEASE_USER="${ANDROID_KEY_ALIAS:-velocity}"
+            export GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD="${ANDROID_KEYSTORE_PASSWORD:-}"
+            "$GODOT_BIN" --headless --path work --export-release "Android" "$APK_PATH"
+            echo "signing=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "No release keystore secret: exporting a DEBUG-SIGNED APK (testing only)."
+            "$GODOT_BIN" --headless --path work --export-debug "Android" "$APK_PATH"
+            echo "signing=debug" >> "$GITHUB_OUTPUT"
+          fi
+          ls -l "$APK_PATH"
+          test -s "$APK_PATH"
+
+      - name: Verify APK signature
+        run: |
+          set -euo pipefail
+          APKSIGNER="$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -z "$APKSIGNER" ]; then
+            APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          fi
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+          echo "APK signing mode: ${{ steps.export.outputs.signing }}"
+          echo "APK size: $(du -h "$APK_PATH" | cut -f1)"
+          echo "::notice::Velocity APK built (${{ steps.export.outputs.signing }}-signed, $(du -h "$APK_PATH" | cut -f1))"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: velocity-apk
+          path: work/build/velocity.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Attach APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          SIGNING_MODE: ${{ steps.export.outputs.signing }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_RELEASE_TAG:-}"
+          if [ -z "$TAG" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag requested; skipping Release attachment."
+            exit 0
+          fi
+          echo "Attaching signed APK to release ${TAG}"
+          NOTES="Velocity Android APK (${SIGNING_MODE}-signed), built from ${SOURCE_REPO}@${SOURCE_REF} with game data from this repository at ${GITHUB_SHA}."
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Velocity ${TAG}" --notes "$NOTES"
+          fi
+          # Replace any previous asset with the same name.
+          gh release upload "$TAG" "$APK_PATH#velocity.apk" --clobber
